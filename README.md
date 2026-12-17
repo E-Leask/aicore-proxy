@@ -54,7 +54,27 @@ curl -X POST http://$HOST_IP:8080/generate \
 
 ---
 
+## Building & Installing (GitHub Actions CI)
+
+APK builds and unit tests run automatically in **GitHub Actions** ([.github/workflows/android-ci.yml](.github/workflows/android-ci.yml)):
+
+- Runs `./gradlew testDebugUnitTest` and `./gradlew assembleDebug` on `ubuntu-latest` (JDK 17)
+- Stamps the short Git SHA into `versionName` and signs `main` debug builds with a persistent PKCS12 keystore from GitHub Secrets (`DEBUG_KEYSTORE_BASE64`, `DEBUG_KEYSTORE_PASSWORD`, `DEBUG_KEY_ALIAS`) when configured
+- Uploads the built APK as the `AICoreProxy-debug-apk` artifact
+
+Once built, install the latest passing CI APK directly onto the Android host over Wireless Debugging using `gh` and `adb`:
+
+```bash
+# If already connected via adb:
+./scripts/install-latest.sh --launch
+
+# Or connect wirelessly and install in one step:
+./scripts/install-latest.sh --connect <PHONE_IP>:<ADB_PORT> --launch
+```
+
+---
+
 ## Documentation
 
-- [SPEC.md](SPEC.md) — Full functional and technical specification (dependencies, HTTP JSON schemas, client lifecycle & `.close()` pooling, AICore foreground constraints, UI design, and verification plan)
+- [SPEC.md](SPEC.md) — Full functional and technical specification (dependencies, HTTP JSON schemas, client lifecycle & `.close()` pooling, AICore foreground constraints, UI design, GitHub Actions CI/signing, and verification plan)
 - [docs/original-notes.md](docs/original-notes.md) — Original Gemini design conversation notes

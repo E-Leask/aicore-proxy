@@ -432,13 +432,47 @@ A single-screen **Jetpack Compose (Material 3)** dashboard designed for minimal 
 
 ---
 
-## 9. Verification & Acceptance Plan
+## 9. Build, Testing, GitHub Actions CI & Deployment
+
+Because development and testing happen from inside the Android Linux Terminal (AVF `aarch64` Debian VM) without a local Android SDK toolchain, **all APK builds and unit tests are executed in GitHub Actions**, modeled after `E-Leask/desk-touchpad`.
+
+### 9.1 Gradle Versioning & Debug Keystore Signing (`app/build.gradle.kts`)
+- **Commit-stamped `versionName`:** Resolve the short Git SHA at Gradle configuration time (`git rev-parse --short HEAD`, falling back to `"dev"`) and expose it in both `versionName = "0.1.0-$gitShortSha"` and `BuildConfig.GIT_SHA` (displayed in the app UI).
+- **Persistent CI debug signing:** Configure `signingConfigs.getByName("debug")` to read optional `DEBUG_KEYSTORE_PATH`, `DEBUG_KEYSTORE_PASSWORD`, and `DEBUG_KEY_ALIAS` environment variables (PKCS12 keystore). When present on `main` CI builds, the APK is signed with the persistent key so wireless `adb install -r` upgrades preserve app data and settings (including the Bearer API token). Fork PRs and local builds automatically fall back to AGP's default debug keystore.
+- **Toolchain:** JDK 17 (`temurin`), Android `compileSdk = 35`, `targetSdk = 35`, `minSdk = 26`, Gradle wrapper (`./gradlew`).
+
+### 9.2 Unit Test Suites (`./gradlew testDebugUnitTest`)
+Keep core routing, request validation, options mapping, and client-pool eviction logic decoupled from Android runtime classes so they run fast on the JVM in CI:
+- `RequestValidationTest` — Verifies JSON deserialization, defaults, enum parsing, Bearer token auth middleware, and `400`/`401` responses via Ktor `testApplication`.
+- `ErrorMappingTest` — Verifies mapping of `FeatureStatus` (`UNAVAILABLE`, `DOWNLOADABLE`) and `GenAiException.ErrorCode` (`BACKGROUND_USE_BLOCKED` → `503`, `BUSY` → `429`, `REQUEST_TOO_LARGE` → `413`) to the error JSON envelope.
+- `ClientRegistryTest` — Verifies client caching by options key, LRU eviction, and guaranteed `.close()` invocation on eviction and shutdown.
+
+### 9.3 GitHub Actions Workflow (`.github/workflows/android-ci.yml`)
+- Runs on `ubuntu-latest` for pushes and pull requests to `main` touching Android/Gradle sources, plus manual `workflow_dispatch`.
+- Steps:
+  1. Checkout repository (`actions/checkout@v4`).
+  2. Set up JDK 17 (`actions/setup-java@v5`, `temurin`) and Gradle (`gradle/actions/setup-gradle@v4`).
+  3. Run JVM unit tests: `./gradlew testDebugUnitTest --stacktrace`.
+  4. Decode persistent PKCS12 debug keystore from `secrets.DEBUG_KEYSTORE_BASE64` into `${RUNNER_TEMP}/debug.p12` (`chmod 600`) if configured, exporting `DEBUG_KEYSTORE_PATH`.
+  5. Build APK: `./gradlew assembleDebug --stacktrace` with `DEBUG_KEYSTORE_PASSWORD` and `DEBUG_KEY_ALIAS`.
+  6. Remove `${RUNNER_TEMP}/debug.p12` in an `if: always()` cleanup step.
+  7. Upload `app/build/outputs/apk/debug/*.apk` as the `AICoreProxy-debug-apk` workflow artifact (`actions/upload-artifact@v4`).
+
+### 9.4 Wireless Deployment (`scripts/install-latest.sh`)
+- Downloads the latest passing `AICoreProxy-debug-apk` artifact via `gh` (with automatic retry on transient network/API errors) and installs it onto the Android host over Wireless Debugging via `adb install -r`.
+- Supports `--pair <ip:port>`, `--connect <ip:port>`, `--serial <serial>`, `--run <run-id>`, `--repo <owner/repo>`, and `--launch` (launches `com.aicoreproxy/.MainActivity`).
+- Automatically handles `INSTALL_FAILED_UPDATE_INCOMPATIBLE` by uninstalling and reinstalling if the signing key changes.
+
+---
+
+## 10. Verification & Acceptance Plan
 
 | # | Milestone | Command / Check | Expected Outcome |
 | :--- | :--- | :--- | :--- |
-| **1** | **Build & Dependency Resolution** | Build and launch the proxy app on an AICore-capable Android device | App compiles cleanly with all 5 ML Kit GenAI artifacts and starts Ktor server on `:8080` without missing-dependency errors |
-| **2** | **Health & Adapter Status** | `curl http://$HOST_IP:8080/status` from the Debian VM | Returns `200 OK` with `appInForeground: true` and per-adapter `FeatureStatus` values |
-| **3** | **Summarization Adapter Download & Inference** | `curl -X POST http://$HOST_IP:8080/summarize -H "Content-Type: application/json" -d '{"text": "<article >400 chars, <3000 words>"}'` | Downloads the Summarization LoRA adapter if `DOWNLOADABLE` and returns a strict 3-bullet JSON summary from AICore |
-| **4** | **Adapter Routing Verification** | Compare `POST /summarize` vs. `POST /generate` on the same article text | `/summarize` returns strict 1–3 bullet output from the Summarization LoRA; `/generate` returns free-form base-model completion |
-| **5** | **Foreground Constraint Handling** | Background the proxy app and send `POST /generate` from the Debian VM | Returns `503 Service Unavailable` with `error.code == "BACKGROUND_USE_BLOCKED"` (not an unhandled crash) |
-| **6** | **Resource Cleanup** | Stop the server and close the app | All cached ML Kit clients have `.close()` invoked and port `8080` is released cleanly |
+| **1** | **CI Build & Unit Tests** | Push Android project to `main` (or trigger `Android CI` via `workflow_dispatch`) | `testDebugUnitTest` and `assembleDebug` pass in GitHub Actions with all 5 ML Kit GenAI artifacts and upload `AICoreProxy-debug-apk` |
+| **2** | **Wireless Install & Launch** | `./scripts/install-latest.sh --connect <HOST_IP>:<ADB_PORT> --launch` from the Debian VM | Installs the CI-built APK onto the phone and launches `AICoreProxy`, starting Ktor on `:8080` |
+| **3** | **Health & Adapter Status** | `curl http://$HOST_IP:8080/status` from the Debian VM | Returns `200 OK` with `appInForeground: true` and per-adapter `FeatureStatus` values |
+| **4** | **Summarization Adapter Download & Inference** | `curl -X POST http://$HOST_IP:8080/summarize -H "Content-Type: application/json" -d '{"text": "<article >400 chars, <3000 words>"}'` | Downloads the Summarization LoRA adapter if `DOWNLOADABLE` and returns a strict 3-bullet JSON summary from AICore |
+| **5** | **Adapter Routing Verification** | Compare `POST /summarize` vs. `POST /generate` on the same article text | `/summarize` returns strict 1–3 bullet output from the Summarization LoRA; `/generate` returns free-form base-model completion |
+| **6** | **Foreground Constraint Handling** | Background the proxy app and send `POST /generate` from the Debian VM | Returns `503 Service Unavailable` with `error.code == "BACKGROUND_USE_BLOCKED"` (not an unhandled crash) |
+| **7** | **Resource Cleanup** | Stop the server and close the app | All cached ML Kit clients have `.close()` invoked and port `8080` is released cleanly |
